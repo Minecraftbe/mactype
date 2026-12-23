@@ -213,6 +213,11 @@ HOOK_MANUALLY(HRESULT, CreateDeviceContext7, (
 			  ID2D1DeviceContext6** deviceContext
 			  ), (This, options, deviceContext))
 
+HOOK_MANUALLY(HRESULT, FindFamilyName, (
+			  IDWriteFontCollection* self, WCHAR const* familyName,
+			  UINT32* familyIndex, BOOL* exists
+			  ), (self, familyName, familyIndex, exists))
+
 HOOK_MANUALLY(HRESULT, CreateTextFormat, (
 			   IDWriteFactory* self,
 			   __in_z WCHAR const* fontFamilyName,

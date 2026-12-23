@@ -1,0 +1,68 @@
+name: Build MacType Core
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  core:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Fetch pinned dependency sources
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sources = @{
+            'snowie2000/IniParser' = 'a457397ffa9d20e8df43e2c143c60da78c16c059'
+            'snowie2000/rewolf-wow64ext' = '667359c7967249dd9d28d8f8cef65b60e7e2d963'
+            'snowie2000/freetype' = 'ef771574d04721baf45a1b66bfb4692193603088'
+            'microsoft/Detours' = '8ec477064c39a260fb6d9916c3e602168e63c0a4'
+          }
+          foreach ($repo in $sources.Keys) {
+            $dir = "deps/check/$($repo.Split('/')[1])"
+            git init --quiet $dir
+            git -C $dir fetch --depth=1 "https://github.com/$repo.git" $sources[$repo]
+            git -C $dir checkout --detach FETCH_HEAD
+          }
+
+      - name: Compile Win32 and x64 Core with static Detours
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.ATL -find MSBuild\Current\Bin\MSBuild.exe | Select-Object -First 1
+          if (!$msbuild) { throw 'Visual Studio with ATL required' }
+          New-Item -ItemType Directory -Path deps/lib, package
+          foreach ($arch in 'Win32','x64') {
+            $build = "deps/build-$arch"
+            cmake -S .github/build -B $build -G 'Visual Studio 17 2022' -DCMAKE_SUPPRESS_REGENERATION=ON -A $arch
+            cmake --build $build --config Release -- /m:1 /nr:false
+            Copy-Item "$build/lib/*.lib" deps/lib
+            & $msbuild gdipp.sln /t:MacType /p:Configuration=Rel+Detours "/p:Platform=$arch" "/p:FREETYPE_PATH=$PWD\deps\check\freetype" "/p:INI_PARSER_PATH=$PWD\deps\check\IniParser" /v:minimal
+          }
+          Copy-Item 'Rel+Detours/MacType.Core.dll','x64/Rel+Detours/MacType64.Core.dll' package
+
+          foreach ($file in 'MacType.Core.dll','MacType64.Core.dll') {
+            $bytes = [IO.File]::ReadAllBytes((Resolve-Path "package/$file").Path)
+            $offset = [BitConverter]::ToInt32($bytes, 0x3c)
+            $machine = [BitConverter]::ToUInt16($bytes, $offset + 4)
+            $expected = if ($file -eq 'MacType.Core.dll') { 0x14c } else { 0x8664 }
+            if ($machine -ne $expected) { throw "Wrong architecture for $file" }
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MacType-Core-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            package/MacType.Core.dll
+            package/MacType64.Core.dll
+          if-no-files-found: error

@@ -153,6 +153,13 @@ const CGdippSettings* CGdippSettings::GetInstanceNoInit()
 	return pSettings;
 }
 
+void CGdippSettings::LoadFontRules(CFontSubstitutesIniArray& rules) const
+{
+	wstring names = _T("FontSubstitutes@") + wstring(m_szexeName);
+	AddListFromSection(_IsFreeTypeProfileSectionExists(names.c_str(), m_szFileName)
+		? names.c_str() : _T("FontSubstitutes"), m_szFileName, rules);
+}
+
 void CGdippSettings::DelayedInit()
 {
 	if (!g_pFTEngine) {
@@ -200,14 +207,10 @@ void CGdippSettings::DelayedInit()
 
 	//FontSubstitutes
 	CFontSubstitutesIniArray arrFontSubstitutes;
-	wstring names = _T("FontSubstitutes@") + wstring(m_szexeName);
-	if (_IsFreeTypeProfileSectionExists(names.c_str(), m_szFileName))
-		AddListFromSection(names.c_str(), m_szFileName, arrFontSubstitutes);
-	else
-		AddListFromSection(_T("FontSubstitutes"), m_szFileName, arrFontSubstitutes);
+	LoadFontRules(arrFontSubstitutes);
 	m_FontSubstitutesInfo.init(m_nFontSubstitutes, arrFontSubstitutes);
 
-	names = _T("Individual@") + wstring(m_szexeName);
+	wstring names = _T("Individual@") + wstring(m_szexeName);
 	if (_IsFreeTypeProfileSectionExists(names.c_str(), NULL))
 		AddIndividualFromSection(names.c_str(), NULL, m_arrIndividual);
 	else
@@ -628,6 +631,7 @@ SKIP:
 				//patched by krrr https://github.com/krrr/mactype/commit/146a213e2304208cb3c1a3e6fa941a386d908761
 	m_nBitmapHeight = _GetFreeTypeProfileBoundInt(_T("MaxBitmap"), 0, 0, 255, lpszFile);
 	m_bHintSmallFont = _GetFreeTypeProfileInt(_T("HintSmallFont"), 0, lpszFile);
+	m_bDirectWriteRender = !!_GetFreeTypeProfileInt(_T("DirectWriteRender"), 1, lpszFile);
 	m_bDirectWrite = _GetFreeTypeProfileInt(_T("DirectWrite"), 0, lpszFile);
 	m_nLcdFilter	= _GetFreeTypeProfileInt(_T("LcdFilter"), 0, lpszFile);
 	m_nFontSubstitutes = _GetFreeTypeProfileBoundInt(_T("FontSubstitutes"),

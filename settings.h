@@ -277,6 +277,7 @@ private:
 
 	BOOL m_bHintSmallFont;
 	BOOL m_bDirectWrite;
+	BOOL m_bDirectWriteRender;
 	int  m_nBolderMode;
 	int  m_nGammaMode;
 	float m_fGammaValue;
@@ -408,6 +409,7 @@ private:
 		, m_nCacheMaxBytes(0)
 		, m_bHintSmallFont(true)
 		, m_bDirectWrite(true)
+		, m_bDirectWriteRender(true)
 		, m_nScreenDpi(96)
 		, m_bUseCustomPixelLayout(false)
 	{
@@ -439,6 +441,8 @@ public:
 	bool UseMapping() const { return m_bUseMapping; }
 	bool LoadOnDemand() const { return m_bLoadOnDemand; }
 	char FontLink() const { return m_bFontLink; }
+	BOOL DirectWriteRender() const { return m_bDirectWriteRender; }
+	void LoadFontRules(CFontSubstitutesIniArray& rules) const;
 	BOOL DirectWrite() const { return m_bDirectWrite; }
 	BOOL HintSmallFont() const { return m_bHintSmallFont; }
 //	bool EnableKerning() const { return m_bEnableKerning; }

@@ -1,6 +1,10 @@
 #include "directwrite.h"
 #include "settings.h"
 #include "dynCodeHelper.h"
+#include "dwfamilies.h"
+
+// Fixed at hook installation, like the set of installed methods.
+static DWriteFamilies::Rules familyRules;
 
 void MyDebug(const TCHAR * sz, ...)
 {
@@ -1368,6 +1372,29 @@ bool hookFontCreation(CComPtr<IDWriteFactory>& pDWriteFactory) {
 	return true;
 }
 
+// Avoid the rendering hooks and late font-face swaps. Select the family
+// before DirectWrite chooses a face, computes metrics or shapes glyphs.
+static bool HookFamilySelection(IUnknown* factory)
+{
+	static volatile LONG state = 0;
+	// The project disables thread-safe local static initialization.
+	// A reentrant factory call must not wait on the installing thread.
+	LONG previous = InterlockedCompareExchange(&state, 1, 0);
+	if (previous != 0)
+		return previous == 2;
+
+	CComQIPtr<IDWriteFactory> dw(factory);
+	CComPtr<IDWriteFontCollection> fonts;
+	if (dw) {
+		HOOK(dw, CreateTextFormat, 15);
+		if (SUCCEEDED(dw->GetSystemFontCollection(&fonts, FALSE)) && fonts)
+			HOOK(fonts, FindFamilyName, 5);
+	}
+	bool ready = ISHOOKED(CreateTextFormat) && ISHOOKED(FindFamilyName);
+	InterlockedExchange(&state, ready ? 2 : 0);
+	return ready;
+}
+
 bool hookDirectWrite(IUnknown ** factory)	//此函数需要改进以判断是否成功hook
 {
 	//CoInitialize(NULL);
@@ -1497,6 +1524,23 @@ void HookD2DDll()
 #ifdef DEBUG
 	//MessageBox(0, L"HookD2DDll", NULL, MB_OK);
 #endif
+	const auto settings = CGdippSettings::GetInstanceNoInit();
+	if (!settings->DirectWriteRender()) {
+		if (!settings->FontSubstitutes())
+			return;
+		settings->LoadFontRules(familyRules);
+		if (familyRules.empty())
+			return;
+		HMODULE module = GetModuleHandleW(L"dwrite.dll");
+		if (!module)
+			module = LoadLibraryW(L"dwrite.dll");
+		if (module) {
+			*(DWORD_PTR*)&ORIG_DWriteCreateFactory = (DWORD_PTR)GetProcAddress(module, "DWriteCreateFactory");
+			if (ORIG_DWriteCreateFactory)
+				hook_demand_DWriteCreateFactory();
+		}
+		return;
+	}
 	HMODULE d2d1 = GetModuleHandle(_T("d2d1.dll"));
 	HMODULE dw = GetModuleHandle(_T("dwrite.dll"));
 
@@ -1585,8 +1629,12 @@ HRESULT WINAPI IMPL_DWriteCreateFactory(__in DWRITE_FACTORY_TYPE factoryType,
 	__out IUnknown **factory)
 {
 	HRESULT ret = ORIG_DWriteCreateFactory(factoryType, iid, factory); 
-	if (SUCCEEDED(ret))
-		hookDirectWrite(factory);
+	if (SUCCEEDED(ret) && factory && *factory) {
+		if (familyRules.empty())
+			hookDirectWrite(factory);
+		else
+			HookFamilySelection(*factory);
+	}
 	return ret;
 }
 
@@ -1675,6 +1723,15 @@ HRESULT WINAPI IMPL_DWriteFontFaceReference_CreateFontFaceWithSimulations(
 	return ret;
 }
 
+HRESULT WINAPI IMPL_FindFamilyName(IDWriteFontCollection* self, WCHAR const* name,
+	UINT32* index, BOOL* exists)
+{
+	return DWriteFamilies::FindFamily(familyRules, name, index, exists,
+		[&](const WCHAR* family, UINT32* pos, BOOL* found) {
+			return ORIG_FindFamilyName(self, family, pos, found);
+		});
+}
+
 HRESULT  WINAPI IMPL_CreateTextFormat(IDWriteFactory* self,
 	__in_z WCHAR const* fontFamilyName,
 	__maybenull IDWriteFontCollection* fontCollection,
@@ -1685,6 +1742,14 @@ HRESULT  WINAPI IMPL_CreateTextFormat(IDWriteFactory* self,
 	__in_z WCHAR const* localeName,
 	__out IDWriteTextFormat** textFormat)
 {
+	if (!familyRules.empty()) {
+		return DWriteFamilies::CreateFormat(familyRules, self, fontFamilyName, fontCollection, textFormat,
+			[&](const WCHAR* family, IDWriteTextFormat** out) {
+				return ORIG_CreateTextFormat(self, family, fontCollection, fontWeight, fontStyle,
+					fontStretch, fontSize, localeName, out);
+			});
+	}
+
 	LOGFONT lf = { 0 };
 	StringCchCopy(lf.lfFaceName, LF_FACESIZE, fontFamilyName);
 	const CGdippSettings* pSettings = CGdippSettings::GetInstance();
