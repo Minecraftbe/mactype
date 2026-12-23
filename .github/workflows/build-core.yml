@@ -47,6 +47,7 @@ jobs:
             $build = "deps/build-$arch"
             cmake -S .github/build -B $build -G 'Visual Studio 17 2022' -DCMAKE_SUPPRESS_REGENERATION=ON -A $arch
             cmake --build $build --config Release -- /m:1 /nr:false
+            & "$build/Release/DirectWriteAA.exe"
             Copy-Item "$build/lib/*.lib" deps/lib
             & $msbuild gdipp.sln /t:MacType /p:Configuration=Rel+Detours "/p:Platform=$arch" "/p:FREETYPE_PATH=$PWD\deps\check\freetype" "/p:INI_PARSER_PATH=$PWD\deps\check\IniParser" /v:minimal
           }

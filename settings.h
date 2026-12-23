@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common.h"
+#include "dwaa.h"
 #include "gdiPlusFlat2.h"
 #include "cache.h"
 #include "hash_list.h"
@@ -278,6 +279,7 @@ private:
 	BOOL m_bHintSmallFont;
 	BOOL m_bDirectWrite;
 	BOOL m_bDirectWriteRender;
+	DWriteAA::Mode m_dwAntiAlias = DWriteAA::Inherit;
 	int  m_nBolderMode;
 	int  m_nGammaMode;
 	float m_fGammaValue;
@@ -441,6 +443,7 @@ public:
 	bool UseMapping() const { return m_bUseMapping; }
 	bool LoadOnDemand() const { return m_bLoadOnDemand; }
 	char FontLink() const { return m_bFontLink; }
+	DWriteAA::Mode DirectWriteAntiAliasMode() const { return m_dwAntiAlias; }
 	BOOL DirectWriteRender() const { return m_bDirectWriteRender; }
 	void LoadFontRules(CFontSubstitutesIniArray& rules) const;
 	BOOL DirectWrite() const { return m_bDirectWrite; }

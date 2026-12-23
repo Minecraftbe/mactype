@@ -631,6 +631,8 @@ SKIP:
 				//patched by krrr https://github.com/krrr/mactype/commit/146a213e2304208cb3c1a3e6fa941a386d908761
 	m_nBitmapHeight = _GetFreeTypeProfileBoundInt(_T("MaxBitmap"), 0, 0, 255, lpszFile);
 	m_bHintSmallFont = _GetFreeTypeProfileInt(_T("HintSmallFont"), 0, lpszFile);
+	m_dwAntiAlias = DWriteAA::Parse(_GetFreeTypeProfileStrFromSection(c_szGeneral,
+		_T("DirectWriteAntiAliasMode"), _T(""), lpszFile).c_str());
 	m_bDirectWriteRender = !!_GetFreeTypeProfileInt(_T("DirectWriteRender"), 1, lpszFile);
 	m_bDirectWrite = _GetFreeTypeProfileInt(_T("DirectWrite"), 0, lpszFile);
 	m_nLcdFilter	= _GetFreeTypeProfileInt(_T("LcdFilter"), 0, lpszFile);

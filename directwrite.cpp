@@ -5,6 +5,8 @@
 
 // Fixed at hook installation, like the set of installed methods.
 static DWriteFamilies::Rules familyRules;
+static bool fullRender = true;
+static DWriteAA::Mode aaMode = DWriteAA::Inherit;
 
 void MyDebug(const TCHAR * sz, ...)
 {
@@ -222,6 +224,8 @@ Params::Params() {
 			AntialiasMode = D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE;
 	}
 	
+	if (DWriteAA::Geometry(aaMode) != DWRITE_PIXEL_GEOMETRY_FLAT)
+		PixelGeometry = DWriteAA::Geometry(aaMode);
 	RenderingMode = (DWRITE_RENDERING_MODE)pSettings->RenderingModeForDW();
 	GrayscaleEnhancedContrast = pSettings->ContrastForDW();
 	switch (pSettings->GetFontSettings().GetHintingMode())
@@ -296,7 +300,8 @@ void HookFactory(ID2D1Factory* pD2D1Factory) {
 		// methods declared in the header.
 		HOOK(ptr, CreateWicBitmapRenderTarget, 13);
 		HOOK(ptr, CreateHwndRenderTarget, 14);
-		//HOOK(ptr, CreateDxgiSurfaceRenderTarget, 15);
+		if (!fullRender)
+			HOOK(ptr, CreateDxgiSurfaceRenderTarget, 15);
 		HOOK(ptr, CreateDCRenderTarget, 16);
 		MyDebug(L"ID2D1Factory hooked");
 
@@ -410,12 +415,52 @@ void HookRenderTargetMethod(
 	methodHookers[hookCategory].lpHookFunc(pD2D1RenderTarget);
 }
 
+static D2D1_TEXT_ANTIALIAS_MODE TargetTextMode()
+{
+	return aaMode == DWriteAA::Inherit ? GetD2DParams()->AntialiasMode : DWriteAA::TextMode(aaMode);
+}
+
+// Forward the original object unless the requested pixel order or an
+// incompatible aliased rendering mode requires a change.
+static CComPtr<IDWriteRenderingParams> TargetParams(IDWriteRenderingParams* source)
+{
+	CComPtr<IDWriteRenderingParams> params = source;
+	if (aaMode == DWriteAA::Inherit || aaMode == DWriteAA::SystemDefault || !ORIG_DWriteCreateFactory)
+		return params;
+	auto geometry = DWriteAA::Geometry(aaMode);
+	if (geometry == DWRITE_PIXEL_GEOMETRY_FLAT || (source && source->GetPixelGeometry() == geometry)) {
+		if (!source)
+			return params;
+		auto mode = static_cast<DWRITE_RENDERING_MODE1>(source->GetRenderingMode());
+		if (mode == DWriteAA::CompatibleRendering(aaMode, mode))
+			return params;
+	}
+	CComPtr<IDWriteFactory3> factory;
+	if (FAILED(ORIG_DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
+		__uuidof(IDWriteFactory3), reinterpret_cast<IUnknown**>(&factory))) || !factory)
+		return params;
+	CComPtr<IDWriteRenderingParams> defaults;
+	if (!source && SUCCEEDED(factory->CreateRenderingParams(&defaults)))
+		source = defaults;
+	CComQIPtr<IDWriteRenderingParams3> original(source);
+	if (auto replacement = DWriteAA::WithAntialias(aaMode, factory, original)) {
+		params.Release();
+		params.Attach(replacement);
+	}
+	return params;
+}
+
 void HookRenderTarget(
 	ID2D1RenderTarget* pD2D1RenderTarget,
 	D2D1RenderTargetCategory hookCategory
 	){
 	MyDebug(L"HookRenderTarget %d", hookCategory);
-	static bool loaded = [&] {
+	if (!fullRender) {
+		CCriticalSectionLock lock(CCriticalSectionLock::CS_DWRITE);
+		CComPtr<ID2D1RenderTarget> ptr = pD2D1RenderTarget;
+		HOOK(ptr, CreateCompatibleRenderTarget, 12);
+	}
+	static bool loaded = fullRender && [&] {
 		CComPtr<ID2D1RenderTarget> ptr = pD2D1RenderTarget;
 		HOOK(ptr, CreateCompatibleRenderTarget, 12);
 		HOOK(ptr, D2D1RenderTarget_DrawTextLayout, 28);
@@ -483,6 +528,24 @@ void HookRenderTarget(
 		COM_METHOD_HOOKER(ID2D1DeviceContext, D2D1DeviceContext_DrawGlyphRun1, 82)
 	};
 
+	if (!fullRender) {
+		const bool checkParams = aaMode != DWriteAA::SystemDefault;
+		{
+			CCriticalSectionLock lock(CCriticalSectionLock::CS_DWRITE);
+			HookRenderTargetMethod(pD2D1RenderTarget, hookCategory, hookSetTextAntialiasMode);
+			if (checkParams)
+				HookRenderTargetMethod(pD2D1RenderTarget, hookCategory, hookSetTextRenderingParams);
+		}
+		pD2D1RenderTarget->SetTextAntialiasMode(TargetTextMode());
+		if (checkParams) {
+			CComPtr<IDWriteRenderingParams> current;
+			pD2D1RenderTarget->GetTextRenderingParams(&current);
+			if (current || DWriteAA::Geometry(aaMode) != DWRITE_PIXEL_GEOMETRY_FLAT)
+				pD2D1RenderTarget->SetTextRenderingParams(current);
+		}
+		return;
+	}
+
 	if (hookCategory == D2D1_RENDER_TARGET_CATEGORY) {
 		static bool loaded1 = [&] {			
 			CCriticalSectionLock __lock(CCriticalSectionLock::CS_DWRITE);
@@ -526,7 +589,7 @@ void HookRenderTarget(
 	}
 
 	//pD2D1RenderTarget->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_DEFAULT);
-	pD2D1RenderTarget->SetTextAntialiasMode(GetD2DParams()->AntialiasMode);
+	pD2D1RenderTarget->SetTextAntialiasMode(TargetTextMode());
 	if (GetD2DRenderingParams(NULL)) {
 		pD2D1RenderTarget->SetTextRenderingParams(GetD2DRenderingParams(NULL));
 	}
@@ -534,6 +597,28 @@ void HookRenderTarget(
 
 
 //DWrite hooks
+HRESULT WINAPI IMPL_CreateAlphaTexture(IDWriteGlyphRunAnalysis* This,
+	DWRITE_TEXTURE_TYPE type, RECT const* bounds, BYTE* data, UINT32 size)
+{
+	HRESULT hr = ORIG_CreateAlphaTexture(This, type, bounds, data, size);
+	if (hr == S_OK)
+		DWriteAA::ApplyMask(aaMode, type, bounds, data, size);
+	return hr;
+}
+
+static HRESULT FinishAnalysis(HRESULT hr, IDWriteGlyphRunAnalysis** result)
+{
+	static volatile LONG installed = 0;
+	if (DWriteAA::AdjustMask(aaMode) && SUCCEEDED(hr) && result && *result &&
+		InterlockedCompareExchange(&installed, 1, 0) == 0) {
+		CComPtr<IDWriteGlyphRunAnalysis> analysis = *result;
+		HOOK(analysis, CreateAlphaTexture, 4);
+		if (!ISHOOKED(CreateAlphaTexture))
+			InterlockedExchange(&installed, 0);
+	}
+	return hr;
+}
+
 HRESULT WINAPI IMPL_CreateGlyphRunAnalysis(
 	IDWriteFactory* This,
 	DWRITE_GLYPH_RUN const* glyphRun,
@@ -545,6 +630,10 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis(
 	FLOAT baselineOriginY,
 	IDWriteGlyphRunAnalysis** glyphRunAnalysis)
 {
+	if (!fullRender)
+		return FinishAnalysis(ORIG_CreateGlyphRunAnalysis(This, glyphRun, pixelsPerDip,
+			transform, renderingMode, measuringMode, baselineOriginX, baselineOriginY,
+			glyphRunAnalysis), glyphRunAnalysis);
 	HRESULT hr = E_FAIL;
 	if (FAILED(hr) && renderingMode != DWRITE_RENDERING_MODE_ALIASED) {
 		MyDebug(L"Try DW2");
@@ -627,6 +716,7 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis(
 		static bool loaded = [&] {
 			CComPtr<IDWriteGlyphRunAnalysis> ptr = *glyphRunAnalysis;
 			HOOK(ptr, GetAlphaBlendParams, 5);
+			FinishAnalysis(hr, glyphRunAnalysis);
 			return true;
 		}();
 	}
@@ -639,13 +729,26 @@ HRESULT WINAPI IMPL_GetGdiInterop(
 	) 
 {
 	HRESULT hr = ORIG_GetGdiInterop(This, gdiInterop);
-	static bool loaded = [&] {
+	if (SUCCEEDED(hr) && gdiInterop && *gdiInterop) {
+		CCriticalSectionLock lock(CCriticalSectionLock::CS_DWRITE);
 		CComPtr<IDWriteGdiInterop> gdip = *gdiInterop;
 		HOOK(gdip, CreateBitmapRenderTarget, 7);
-		return true;
-	}();
+	}
 	MyDebug(L"IMPL_GetGdiInterop hooked");
 	return hr;
+}
+
+static DWRITE_TEXT_ANTIALIAS_MODE BitmapMode()
+{
+	return DWriteAA::TextMode(aaMode) == D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE
+		? DWRITE_TEXT_ANTIALIAS_MODE_CLEARTYPE : DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE;
+}
+
+HRESULT WINAPI IMPL_BitmapSetTextAntialiasMode(IDWriteBitmapRenderTarget1* This,
+	DWRITE_TEXT_ANTIALIAS_MODE mode)
+{
+	HRESULT hr = ORIG_BitmapSetTextAntialiasMode(This, BitmapMode());
+	return FAILED(hr) ? ORIG_BitmapSetTextAntialiasMode(This, mode) : hr;
 }
 
 HRESULT WINAPI IMPL_CreateBitmapRenderTarget(
@@ -663,12 +766,22 @@ HRESULT WINAPI IMPL_CreateBitmapRenderTarget(
 		height,
 		renderTarget
 		);
-	if (SUCCEEDED(hr)) {
-		static bool loaded = [&] {
-			CComPtr<IDWriteBitmapRenderTarget> ptr = *renderTarget;
-			HOOK(ptr, BitmapRenderTarget_DrawGlyphRun, 3);
-			return true;
-		}();
+	if (SUCCEEDED(hr) && renderTarget && *renderTarget) {
+		if (aaMode != DWriteAA::Inherit && aaMode != DWriteAA::SystemDefault) {
+			CComQIPtr<IDWriteBitmapRenderTarget1> target(*renderTarget);
+			if (target) {
+				{
+					CCriticalSectionLock lock(CCriticalSectionLock::CS_DWRITE);
+					HOOK(target, BitmapSetTextAntialiasMode, 12);
+				}
+				target->SetTextAntialiasMode(BitmapMode());
+			}
+		}
+		if (!fullRender && aaMode != DWriteAA::Mono && DWriteAA::Geometry(aaMode) == DWRITE_PIXEL_GEOMETRY_FLAT)
+			return hr;
+		CCriticalSectionLock lock(CCriticalSectionLock::CS_DWRITE);
+		CComPtr<IDWriteBitmapRenderTarget> ptr = *renderTarget;
+		HOOK(ptr, BitmapRenderTarget_DrawGlyphRun, 3);
 	}
 	MyDebug(L"CreateBitmapRenderTarget hooked");
 	return hr;
@@ -718,6 +831,10 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis2(
 	IDWriteGlyphRunAnalysis** glyphRunAnalysis
 	) 
 {
+	if (!fullRender)
+		return FinishAnalysis(ORIG_CreateGlyphRunAnalysis2(This, glyphRun, transform,
+			renderingMode, measuringMode, gridFitMode, antialiasMode, baselineOriginX,
+			baselineOriginY, glyphRunAnalysis), glyphRunAnalysis);
 	HRESULT hr = E_FAIL;
 	if (FAILED(hr) && renderingMode != DWRITE_RENDERING_MODE_ALIASED) {
 		IDWriteFactory3* f;
@@ -799,6 +916,7 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis2(
 		static bool loaded = [&] {
 			CComPtr<IDWriteGlyphRunAnalysis> ptr = *glyphRunAnalysis;
 			HOOK(ptr, GetAlphaBlendParams, 5);
+			FinishAnalysis(hr, glyphRunAnalysis);
 			return true;
 		}();
 	}
@@ -818,6 +936,10 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis3(
 	IDWriteGlyphRunAnalysis** glyphRunAnalysis
 	)
 {
+	if (!fullRender)
+		return FinishAnalysis(ORIG_CreateGlyphRunAnalysis3(This, glyphRun, transform,
+			renderingMode, measuringMode, gridFitMode, antialiasMode, baselineOriginX,
+			baselineOriginY, glyphRunAnalysis), glyphRunAnalysis);
 	MyDebug(L"CreateGlyphRunAnalysis3 hooked");
 	Params* dwParams = GetDWParams();
 	HRESULT hr = E_FAIL;
@@ -883,6 +1005,7 @@ HRESULT WINAPI IMPL_CreateGlyphRunAnalysis3(
 		static bool loaded = [&] {
 			CComPtr<IDWriteGlyphRunAnalysis> ptr = *glyphRunAnalysis;
 			HOOK(ptr, GetAlphaBlendParams, 5);
+			FinishAnalysis(hr, glyphRunAnalysis);
 			return true;
 		}();
 	}
@@ -1043,7 +1166,7 @@ void WINAPI IMPL_D2D1RenderTarget_SetTextAntialiasMode(
 	D2D1_TEXT_ANTIALIAS_MODE textAntialiasMode
 	) {
 	MyDebug(L"IMPL_D2D1RenderTarget_SetTextAntialiasMode hooked");
-	ORIG_D2D1RenderTarget_SetTextAntialiasMode(This, GetD2DParams()->AntialiasMode);
+	ORIG_D2D1RenderTarget_SetTextAntialiasMode(This, TargetTextMode());
 }
 
 void WINAPI IMPL_D2D1DeviceContext_SetTextAntialiasMode(
@@ -1051,7 +1174,7 @@ void WINAPI IMPL_D2D1DeviceContext_SetTextAntialiasMode(
 	D2D1_TEXT_ANTIALIAS_MODE textAntialiasMode
 	) {
 	MyDebug(L"IMPL_D2D1DeviceContext_SetTextAntialiasMode hooked");
-	ORIG_D2D1DeviceContext_SetTextAntialiasMode(This, GetD2DParams()->AntialiasMode);
+	ORIG_D2D1DeviceContext_SetTextAntialiasMode(This, TargetTextMode());
 }
 
 void WINAPI IMPL_D2D1RenderTarget_SetTextRenderingParams(
@@ -1059,7 +1182,7 @@ void WINAPI IMPL_D2D1RenderTarget_SetTextRenderingParams(
 	_In_opt_ IDWriteRenderingParams* textRenderingParams
 	) {
 	MyDebug(L"IMPL_D2D1RenderTarget_SetTextRenderingParams hooked");
-	ORIG_D2D1RenderTarget_SetTextRenderingParams(This, GetD2DRenderingParams(textRenderingParams));
+	ORIG_D2D1RenderTarget_SetTextRenderingParams(This, TargetParams(fullRender ? GetD2DRenderingParams(textRenderingParams) : textRenderingParams));
 }
 
 void WINAPI IMPL_D2D1DeviceContext_SetTextRenderingParams(
@@ -1067,7 +1190,7 @@ void WINAPI IMPL_D2D1DeviceContext_SetTextRenderingParams(
 	_In_opt_ IDWriteRenderingParams* textRenderingParams
 	) {
 	MyDebug(L"IMPL_D2D1DeviceContext_SetTextRenderingParams hooked");
-	ORIG_D2D1DeviceContext_SetTextRenderingParams(This, GetD2DRenderingParams(textRenderingParams));
+	ORIG_D2D1DeviceContext_SetTextRenderingParams(This, TargetParams(fullRender ? GetD2DRenderingParams(textRenderingParams) : textRenderingParams));
 }
 
 HRESULT WINAPI IMPL_CreateDeviceContext(
@@ -1372,9 +1495,9 @@ bool hookFontCreation(CComPtr<IDWriteFactory>& pDWriteFactory) {
 	return true;
 }
 
-// Avoid the rendering hooks and late font-face swaps. Select the family
-// before DirectWrite chooses a face, computes metrics or shapes glyphs.
-static bool HookFamilySelection(IUnknown* factory)
+// Select families before shaping. Install only the requested AA hooks,
+// without the full renderer or its GetAlphaBlendParams overrides.
+static bool HookSelectedMethods(IUnknown* factory)
 {
 	static volatile LONG state = 0;
 	// The project disables thread-safe local static initialization.
@@ -1384,13 +1507,29 @@ static bool HookFamilySelection(IUnknown* factory)
 		return previous == 2;
 
 	CComQIPtr<IDWriteFactory> dw(factory);
-	CComPtr<IDWriteFontCollection> fonts;
-	if (dw) {
+	bool ready = dw.p != nullptr;
+	if (dw && !familyRules.empty()) {
+		CComPtr<IDWriteFontCollection> fonts;
 		HOOK(dw, CreateTextFormat, 15);
 		if (SUCCEEDED(dw->GetSystemFontCollection(&fonts, FALSE)) && fonts)
 			HOOK(fonts, FindFamilyName, 5);
+		ready = ISHOOKED(CreateTextFormat) && ISHOOKED(FindFamilyName);
 	}
-	bool ready = ISHOOKED(CreateTextFormat) && ISHOOKED(FindFamilyName);
+	if (dw && aaMode != DWriteAA::Inherit && aaMode != DWriteAA::SystemDefault) {
+		HOOK(dw, GetGdiInterop, 17);
+		ready = ready && ISHOOKED(GetGdiInterop);
+		if (DWriteAA::AdjustMask(aaMode)) {
+			HOOK(dw, CreateGlyphRunAnalysis, 23);
+			CComQIPtr<IDWriteFactory2> dw2(factory);
+			CComQIPtr<IDWriteFactory3> dw3(factory);
+			if (dw2)
+				HOOK(dw2, CreateGlyphRunAnalysis2, 30);
+			if (dw3)
+				HOOK(dw3, CreateGlyphRunAnalysis3, 31);
+			ready = ready && ISHOOKED(CreateGlyphRunAnalysis) &&
+				(!dw2 || ISHOOKED(CreateGlyphRunAnalysis2)) && (!dw3 || ISHOOKED(CreateGlyphRunAnalysis3));
+		}
+	}
 	InterlockedExchange(&state, ready ? 2 : 0);
 	return ready;
 }
@@ -1525,10 +1664,11 @@ void HookD2DDll()
 	//MessageBox(0, L"HookD2DDll", NULL, MB_OK);
 #endif
 	const auto settings = CGdippSettings::GetInstanceNoInit();
-	if (!settings->DirectWriteRender()) {
-		if (!settings->FontSubstitutes())
-			return;
+	fullRender = !!settings->DirectWriteRender();
+	aaMode = settings->DirectWriteAntiAliasMode();
+	if (!fullRender && settings->FontSubstitutes())
 		settings->LoadFontRules(familyRules);
+	if (!fullRender && aaMode == DWriteAA::Inherit) {
 		if (familyRules.empty())
 			return;
 		HMODULE module = GetModuleHandleW(L"dwrite.dll");
@@ -1630,10 +1770,10 @@ HRESULT WINAPI IMPL_DWriteCreateFactory(__in DWRITE_FACTORY_TYPE factoryType,
 {
 	HRESULT ret = ORIG_DWriteCreateFactory(factoryType, iid, factory); 
 	if (SUCCEEDED(ret) && factory && *factory) {
-		if (familyRules.empty())
+		if (fullRender)
 			hookDirectWrite(factory);
 		else
-			HookFamilySelection(*factory);
+			HookSelectedMethods(*factory);
 	}
 	return ret;
 }
@@ -1988,6 +2128,9 @@ HRESULT WINAPI IMPL_BitmapRenderTarget_DrawGlyphRun(
 	COLORREF textColor,
 	RECT* blackBoxRect)
 {
+	if (!fullRender)
+		return ORIG_BitmapRenderTarget_DrawGlyphRun(This, baselineOriginX, baselineOriginY,
+			measuringMode, glyphRun, TargetParams(renderingParams), textColor, blackBoxRect);
 	Params* dwParams = GetDWParams();
 	HRESULT hr = E_FAIL;
 	if (dwParams->GridFitMode == DWRITE_GRID_FIT_MODE_DISABLED) {

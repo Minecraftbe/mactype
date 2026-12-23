@@ -30,3 +30,7 @@ if(CMAKE_SIZEOF_VOID_P EQUAL 4)
   target_compile_definitions(wow64ext PRIVATE UNICODE _UNICODE WOW64EXT_EXPORTS_)
 endif()
 add_custom_target(core_deps ALL DEPENDS freetype iniparser detours)
+
+add_executable(DirectWriteAA ../../tests/DirectWriteAA.cpp)
+target_compile_definitions(DirectWriteAA PRIVATE UNICODE _UNICODE)
+target_link_libraries(DirectWriteAA PRIVATE dwrite d2d1 windowscodecs ole32)

@@ -163,6 +163,15 @@ HOOK_MANUALLY(HRESULT, CreateGlyphRunAnalysis3, (
 			  IDWriteGlyphRunAnalysis** glyphRunAnalysis
 			  ), (This, glyphRun, transform, renderingMode, measuringMode, gridFitMode, antialiasMode, baselineOriginX, baselineOriginY, glyphRunAnalysis))
 
+HOOK_MANUALLY(HRESULT, CreateAlphaTexture, (
+			  IDWriteGlyphRunAnalysis* This, DWRITE_TEXTURE_TYPE type,
+			  RECT const* bounds, BYTE* data, UINT32 size
+			  ), (This, type, bounds, data, size))
+
+HOOK_MANUALLY(HRESULT, BitmapSetTextAntialiasMode, (
+			  IDWriteBitmapRenderTarget1* This, DWRITE_TEXT_ANTIALIAS_MODE mode
+			  ), (This, mode))
+
 HOOK_MANUALLY(HRESULT, GetAlphaBlendParams, (
 			  IDWriteGlyphRunAnalysis* This,
 			  IDWriteRenderingParams* renderingParams,
